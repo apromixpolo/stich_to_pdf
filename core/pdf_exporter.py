@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import queue
 import sys
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 
 from core.file_manager import MarkdownItem, ViewItem
 from core.html_builder import (
@@ -24,7 +25,11 @@ from core.html_builder import (
 MAX_PDF_HEIGHT_PX = 14000  # Límite seguro bajo el máximo físico de Chromium (200 in)
 
 
-def _run_in_dedicated_thread(fn: Callable[[], object]) -> object:
+def _run_in_dedicated_thread(
+    fn: Callable[[], object],
+    progress_callback: Callable[[int, int, str], None] | None = None,
+    progress_events: queue.Queue[tuple[int, int, str]] | None = None,
+) -> object:
     """Ejecuta Playwright en un hilo dedicado para evitar conflictos con el loop de Streamlit."""
 
     def _wrapper() -> object:
@@ -35,7 +40,23 @@ def _run_in_dedicated_thread(fn: Callable[[], object]) -> object:
         return fn()
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(_wrapper).result()
+        future = executor.submit(_wrapper)
+        if progress_callback is None or progress_events is None:
+            return future.result()
+
+        while not future.done():
+            try:
+                progress_callback(*progress_events.get(timeout=0.1))
+            except queue.Empty:
+                continue
+
+        while True:
+            try:
+                progress_callback(*progress_events.get_nowait())
+            except queue.Empty:
+                break
+
+        return future.result()
 
 
 def check_playwright_ready() -> tuple[bool, str]:
@@ -131,7 +152,25 @@ def _render_html_file_pdf(
     except Exception:
         page.goto(temp_html.as_uri(), wait_until="load", timeout=30000)  # type: ignore[attr-defined]
     _wait_for_render(page)
-    return page.pdf(**pdf_kwargs)  # type: ignore[attr-defined]
+    return _validate_pdf_chunk(
+        page.pdf(**pdf_kwargs),  # type: ignore[attr-defined]
+        filename,
+    )
+
+
+def _validate_pdf_chunk(pdf_bytes: bytes, source_name: str) -> bytes:
+    """Rechaza respuestas vacías o inválidas antes de intentar combinar PDFs."""
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+        raise RuntimeError(f"Chromium no devolvió un PDF válido para «{source_name}».")
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes), strict=False)
+        if len(reader.pages) == 0:
+            raise RuntimeError("El PDF generado no contiene páginas.")
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(f"No se pudo validar el PDF generado para «{source_name}»: {exc}") from exc
+    return pdf_bytes
 
 
 def _render_view_pdf(
@@ -206,7 +245,10 @@ def _render_view_pdf(
             pdf_kwargs["format"] = "A4"
             pdf_kwargs["landscape"] = True
 
-    return page.pdf(**pdf_kwargs)  # type: ignore[attr-defined]
+    return _validate_pdf_chunk(
+        page.pdf(**pdf_kwargs),  # type: ignore[attr-defined]
+        view.renamed_filename,
+    )
 
 
 def generate_pdf_bytes(
@@ -218,6 +260,9 @@ def generate_pdf_bytes(
 ) -> bytes:
     """Genera el PDF final uniendo portada/índice/MD y cada vista HTML renderizada por separado."""
     selected_views = [v for v in views if v.included]
+    if not selected_views:
+        raise RuntimeError("No hay vistas seleccionadas para generar el PDF.")
+
     selected_mds = [m for m in markdown_files if m.included]
     global_mds = [m for m in selected_mds if m.scope == "global"]
 
@@ -231,6 +276,10 @@ def generate_pdf_bytes(
     def _run_export() -> bytes:
         from playwright.sync_api import sync_playwright
 
+        def _notify_progress(step: int, total: int, message: str) -> None:
+            if progress_callback:
+                progress_events.put((step, total, message))
+
         pdf_chunks: list[bytes] = []
         frontmatter_html = build_frontmatter_html(
             config, global_mds, selected_views, attached_md_count=attached_count
@@ -241,7 +290,10 @@ def generate_pdf_bytes(
         with tempfile.TemporaryDirectory(prefix="stitch_pdf_") as tmp_str:
             tmp_dir = Path(tmp_str)
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
                 context = browser.new_context(device_scale_factor=2)
                 page = context.new_page()
 
@@ -249,7 +301,7 @@ def generate_pdf_bytes(
                     if frontmatter_html:
                         current_step += 1
                         if progress_callback:
-                            progress_callback(
+                            _notify_progress(
                                 current_step,
                                 total_steps,
                                 "Renderizando portada, índice y contexto .md...",
@@ -278,7 +330,7 @@ def generate_pdf_bytes(
                     for idx, view in enumerate(selected_views, start=1):
                         current_step += 1
                         if progress_callback:
-                            progress_callback(
+                            _notify_progress(
                                 current_step,
                                 total_steps,
                                 f"Renderizando vista {idx}/{total_views}: {view.display_name}...",
@@ -317,6 +369,9 @@ def generate_pdf_bytes(
                     context.close()
                     browser.close()
 
+        if not pdf_chunks:
+            raise RuntimeError("No se generó ninguna página PDF.")
+
         writer = PdfWriter()
         for chunk in pdf_chunks:
             writer.append(io.BytesIO(chunk))
@@ -326,4 +381,9 @@ def generate_pdf_bytes(
         writer.close()
         return output.getvalue()
 
-    return _run_in_dedicated_thread(_run_export)  # type: ignore[return-value]
+    progress_events: queue.Queue[tuple[int, int, str]] = queue.Queue()
+    return _run_in_dedicated_thread(
+        _run_export,
+        progress_callback=progress_callback,
+        progress_events=progress_events if progress_callback else None,
+    )  # type: ignore[return-value]

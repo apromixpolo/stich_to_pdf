@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
 import streamlit as st
 
 from ui.components import format_file_size, render_html_preview
+
+logger = logging.getLogger(__name__)
 
 
 def render_step_1_load(
@@ -309,10 +312,17 @@ def render_step_3_preview_export(
             ).strip("_")
             or "stitch_documento"
         )
+        if not selected_views:
+            st.warning("Selecciona al menos una vista antes de generar el PDF.")
 
         dl1, dl2, dl3 = st.columns([1.2, 1.1, 1.2])
         with dl1:
-            if st.button("📄 Generar PDF", type="primary", disabled=not pw_ready, use_container_width=True):
+            if st.button(
+                "📄 Generar PDF",
+                type="primary",
+                disabled=not pw_ready or not selected_views,
+                use_container_width=True,
+            ):
                 progress_bar = st.progress(0, text="Iniciando navegador Chromium...")
 
                 def _update_progress(step: int, total: int, message: str) -> None:
@@ -325,7 +335,11 @@ def render_step_3_preview_export(
                     st.rerun()
                 except Exception as exc:
                     progress_bar.empty()
-                    st.error(f"Error al generar el PDF: {exc}")
+                    logger.exception("Falló la generación del PDF")
+                    st.error(
+                        f"Error al generar el PDF ({type(exc).__name__}): {exc}. "
+                        "Revisa la terminal para ver el detalle técnico."
+                    )
 
             pdf_is_fresh = pdf_bytes is not None and pdf_signature == current_signature
             if pdf_is_fresh and pdf_bytes is not None:
